@@ -104,24 +104,26 @@ object RootFlashEngine {
 
     /**
      * Detects ONLY real external USB OTG block disks.
-     * On UFS phones, internal storage also lives at /dev/block/sd* — so we strictly
-     * require `/usb` in the resolved sysfs path (or removable=1) and never return UFS/MMC.
-     * Scans through root first, then falls back to the same sysfs files with plain access.
+     * Strictly requires `/usb` in the resolved sysfs path, excludes UFS/MMC/loop/dm,
+     * and skips any block device mounted on a system-critical path.
      */
     suspend fun listUsbDisks(): List<BlockDisk> {
         val script = """
+            mounts=$(cat /proc/mounts 2>/dev/null || true)
             for d in /sys/block/sd*; do
               [ -e "${'$'}d" ] || continue
               name=$(basename "${'$'}d")
               real=$(readlink -f "${'$'}d" 2>/dev/null || echo "")
-              rem=$(cat "${'$'}d/removable" 2>/dev/null || echo 0)
               case "${'$'}real" in
-                *ufs*|*ufshc*|*mmc*) continue ;;
+                *ufs*|*ufshc*|*mmc*|*loop*|*dm-*) continue ;;
               esac
               case "${'$'}real" in
                 *usb*) ;;
-                *) [ "${'$'}rem" = "1" ] || continue ;;
+                *) continue ;;
               esac
+              if echo "${'$'}mounts" | grep -qE "^/dev/block/${'$'}name[0-9]*[[:space:]]+(/|/system|/vendor|/product|/odm|/apex|/data|/metadata|/boot|/recovery|/cache)([[:space:]]|/)"; then
+                continue
+              fi
               sectors=$(cat "${'$'}d/size" 2>/dev/null || echo 0)
               bytes=$((sectors*512))
               [ "${'$'}bytes" -gt 104857600 ] || continue
@@ -141,12 +143,14 @@ object RootFlashEngine {
     /** Same scan without root. Works when sysfs block entries are world-readable. */
     private fun scanSysfsDirect(): List<BlockDisk> {
         return runCatching {
+            val mounts = File("/proc/mounts").readTextOrNull().orEmpty()
+            val criticalRegex = Regex("""^/dev/block/(sd[a-z]+)[0-9]*\s+(?:/|/system|/vendor|/product|/odm|/apex|/data|/metadata|/boot|/recovery|/cache)(?:\s|/)""", RegexOption.MULTILINE)
+            val criticalDisks = criticalRegex.findAll(mounts).map { it.groupValues[1] }.toSet()
             val blocks = File("/sys/block").listFiles() ?: return emptyList()
-            blocks.filter { it.name.startsWith("sd") }.mapNotNull { d ->
+            blocks.filter { it.name.startsWith("sd") && it.name !in criticalDisks }.mapNotNull { d ->
                 val real = runCatching { d.canonicalPath }.getOrDefault("")
                 if (real.contains("ufs") || real.contains("ufshc") || real.contains("mmc")) return@mapNotNull null
-                val removable = File(d, "removable").readTextOrNull()?.trim() ?: "0"
-                if (!real.contains("usb") && removable != "1") return@mapNotNull null
+                if (!real.contains("usb")) return@mapNotNull null
                 val sectors = File(d, "size").readTextOrNull()?.trim()?.toLongOrNull() ?: 0L
                 val bytes = sectors * 512L
                 if (bytes <= 104_857_600L) return@mapNotNull null
