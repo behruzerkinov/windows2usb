@@ -56,7 +56,7 @@ object RootFlashEngine {
         "/data/adb/ap/bin/su",
     )
 
-    private val flashTools = listOf("sgdisk", "parted", "fdisk", "mkfs.exfat", "mkfs.ntfs", "mkfs.vfat", "mkfs.ext4", "busybox")
+    private val flashTools = listOf("sgdisk", "parted", "fdisk", "mkfs.exfat", "mkfs.ntfs", "mkfs.vfat", "mkfs.ext4", "wimlib-imagex", "losetup", "busybox")
 
     suspend fun runSu(cmd: String, timeoutMs: Long = SU_TIMEOUT_MS): CmdResult = withContext(Dispatchers.IO) {
         var proc: Process? = null
@@ -240,13 +240,20 @@ object RootFlashEngine {
             onLog("Checking root access...")
             if (!hasRoot()) error("Root (su) is required to format to ${fs.label}")
 
+            if (isoUri != null) {
+                val need = querySize(ctx, isoUri)
+                if (need > 0 && need > disk.sizeBytes) {
+                    error("USB drive is too small for this ISO. ISO is %.2f GB, drive is %.2f GB.".format(need / 1_073_741_824.0, disk.sizeBytes / 1_073_741_824.0))
+                }
+            }
+
             onLog("Unmounting ${disk.name}...")
             runSu("umount ${disk.path}* 2>/dev/null || true")
 
             if (ddMode && isoUri != null) {
                 val tmpIso = copyUriToCache(ctx, isoUri, onLog)
                 onLog("Writing raw image (DD mode) to ${disk.path}...")
-                val r = runSu("dd if='${tmpIso.absolutePath}' of='${disk.path}' bs=4M conv=fsync 2>&1", 300_000L)
+                val r = runSu("dd if='${tmpIso.absolutePath}' of='${disk.path}' bs=4M conv=fsync 2>&1", 3_600_000L)
                 tmpIso.delete()
                 if (r.code != 0) error("DD write failed: ${r.output}")
                 onLog("Syncing disk...")
@@ -308,35 +315,11 @@ object RootFlashEngine {
 
             if (isoUri != null) {
                 val tmpIso = copyUriToCache(ctx, isoUri, onLog)
-                val mntIso = "/data/local/tmp/novausb_iso"
-                val mntUsb = "/data/local/tmp/novausb_usb"
-                onLog("Mounting ISO and USB partition...")
-                runSu("mkdir -p '$mntIso' '$mntUsb'")
-                val mountIso = runSu("mount -o loop,ro '${tmpIso.absolutePath}' '$mntIso'")
-                val mountUsbCmd = when (fs) {
-                    FsFormat.NTFS -> "mount -t ntfs3 '$part' '$mntUsb' || mount.ntfs-3g '$part' '$mntUsb' || mount '$part' '$mntUsb'"
-                    FsFormat.EXFAT -> "mount -t exfat '$part' '$mntUsb' || mount '$part' '$mntUsb'"
-                    else -> "mount '$part' '$mntUsb'"
-                }
-                val mountUsb = runSu(mountUsbCmd)
-                if (mountIso.code != 0 || mountUsb.code != 0) {
-                    runSu("umount '$mntIso' 2>/dev/null; umount '$mntUsb' 2>/dev/null")
+                try {
+                    IsoWriter.copyToUsb(tmpIso, part, fs, win11Bypass, onLog)
+                } finally {
                     tmpIso.delete()
-                    error("Mount failed:\nISO: ${mountIso.output}\nUSB: ${mountUsb.output}")
                 }
-                onLog("Copying ISO files (supports >4 GB install.esd on ${fs.label})...")
-                val cp = runSu("cp -r '$mntIso/.' '$mntUsb/'", 900_000L)
-                if (win11Bypass) {
-                    onLog("Injecting Windows 11 bypass (autounattend.xml)...")
-                    val xmlFile = File(ctx.cacheDir, "autounattend.xml")
-                    xmlFile.writeText(bypassXml())
-                    runSu("cp '${xmlFile.absolutePath}' '$mntUsb/autounattend.xml'")
-                    xmlFile.delete()
-                }
-                onLog("Syncing and unmounting...")
-                runSu("sync && umount '$mntIso' && umount '$mntUsb' && rmdir '$mntIso' '$mntUsb'")
-                tmpIso.delete()
-                if (cp.code != 0) error("Copy failed: ${cp.output}")
             }
 
             onLog("Done! Drive formatted to ${fs.label} and ready.")
@@ -380,6 +363,11 @@ object RootFlashEngine {
         mbr[511] = 0xAA.toByte()
         file.writeBytes(mbr)
     }
+
+    private fun querySize(ctx: Context, uri: Uri): Long = runCatching {
+        ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)
+            ?.use { c -> if (c.moveToFirst()) c.getLong(0) else 0L } ?: 0L
+    }.getOrDefault(0L)
 
     private fun copyUriToCache(ctx: Context, uri: Uri, onLog: (String) -> Unit): File {
         onLog("Staging ISO image...")
