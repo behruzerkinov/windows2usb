@@ -85,7 +85,7 @@ fun OptionsStep(ui: FlashUi, onTap: () -> Unit) {
                 modifier = Modifier.fillMaxWidth(),
             )
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            SwitchRow("DD raw image mode", "For Linux hybrid ISOs", ui.ddMode, true) { onTap(); ui.ddMode = it }
+            SwitchRow("DD raw image mode", "For Linux hybrid ISOs. Off = Rufus-style file copy for Windows ISOs", ui.ddMode, true) { onTap(); ui.ddMode = it }
             SwitchRow("Windows 11 bypass", "Skip TPM, Secure Boot, RAM & MS account", ui.win11Bypass, !ui.ddMode) { onTap(); ui.win11Bypass = it }
         }
     }
@@ -105,7 +105,7 @@ fun ReadyStep(ui: FlashUi, selectedDisk: BlockDisk?, statusOk: Boolean?, logText
             SummaryLine("Device", selectedDisk?.path ?: "-")
             SummaryLine("ISO", ui.isoName ?: "None (Format only)")
             SummaryLine("Layout", "${ui.partTable.label} · ${ui.fs.label} · ${ui.label}")
-            SummaryLine("Mode", if (ui.ddMode) "DD Raw Image" else if (ui.win11Bypass) "Standard + Win11 Bypass" else "Standard")
+            SummaryLine("Mode", if (ui.ddMode) "DD Raw Image" else if (ui.win11Bypass) "Rufus-style copy + Win11 bypass" else "Rufus-style file copy")
         }
     }
     if (logText.isNotBlank()) {
