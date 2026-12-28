@@ -213,7 +213,7 @@ private fun ColumnScope.IsoStep(ui: FlashUi, onPickIso: () -> Unit, onTap: () ->
                 style = MaterialTheme.typography.titleMedium,
             )
             Text(
-                text = if (ui.isoUri != null) "Tap to change file" else "Supports >4 GB install.esd on exFAT / NTFS",
+                text = if (ui.isoUri != null) "Tap to change file" else "Windows ISOs copy files (Rufus style). >4 GB WIM needs exFAT, NTFS or wimlib",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
