@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
@@ -33,31 +34,79 @@ data class BlockDisk(
         }
 }
 
+data class RootInfo(
+    val hasRoot: Boolean,
+    val suPath: String?,
+    val uid: String?,
+)
+
 object RootFlashEngine {
     data class CmdResult(val code: Int, val output: String)
 
-    suspend fun runSu(cmd: String): CmdResult = withContext(Dispatchers.IO) {
-        try {
-            val proc = ProcessBuilder("su", "-c", cmd)
-                .redirectErrorStream(true)
-                .start()
-            val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
-            val code = proc.waitFor()
-            CmdResult(code, out.trim())
-        } catch (e: Exception) {
-            CmdResult(-1, e.message ?: "su failed")
+    private const val SU_TIMEOUT_MS = 8_000L
+    private const val SCAN_TIMEOUT_MS = 12_000L
+
+    private val suCandidates = listOf(
+        "/system/bin/su",
+        "/system/xbin/su",
+        "/sbin/su",
+        "/su/bin/su",
+        "/data/adb/magisk/su",
+        "/data/adb/ksu/bin/su",
+        "/data/adb/ap/bin/su",
+    )
+
+    private val flashTools = listOf("sgdisk", "parted", "fdisk", "mkfs.exfat", "mkfs.ntfs", "mkfs.vfat", "mkfs.ext4", "busybox")
+
+    suspend fun runSu(cmd: String, timeoutMs: Long = SU_TIMEOUT_MS): CmdResult = withContext(Dispatchers.IO) {
+        var proc: Process? = null
+        val result = withTimeoutOrNull(timeoutMs) {
+            try {
+                proc = ProcessBuilder("su", "-c", cmd)
+                    .redirectErrorStream(true)
+                    .start()
+                val out = BufferedReader(InputStreamReader(proc!!.inputStream)).use { it.readText() }
+                val code = proc!!.waitFor()
+                CmdResult(code, out.trim())
+            } catch (e: Exception) {
+                CmdResult(-1, e.message ?: "su failed")
+            }
+        }
+        if (result == null) {
+            runCatching { proc?.destroy() }
+            CmdResult(-2, "su timed out")
+        } else {
+            result
         }
     }
 
-    suspend fun hasRoot(): Boolean {
-        val r = runSu("id -u")
-        return r.code == 0 && r.output.trim() == "0"
+    suspend fun hasRoot(): Boolean = inspectRoot().hasRoot
+
+    /** Real root check: app uid, known su binaries, then `id -u` through su. */
+    suspend fun inspectRoot(): RootInfo = withContext(Dispatchers.IO) {
+        val uid = runSu("id -u").takeIf { it.code == 0 }?.output?.trim()
+        if (uid == "0") {
+            val suPath = suCandidates.firstOrNull { File(it).exists() } ?: "su"
+            return@withContext RootInfo(true, suPath, uid)
+        }
+        val suPath = suCandidates.firstOrNull { File(it).exists() }
+        RootInfo(false, suPath, uid)
+    }
+
+    suspend fun installedTools(): List<String> {
+        val script = flashTools.joinToString("; ") { t ->
+            "command -v $t >/dev/null 2>&1 && echo $t"
+        }
+        val r = runSu(script)
+        if (r.code != 0) return emptyList()
+        return r.output.lines().map { it.trim() }.filter { it in flashTools }.distinct()
     }
 
     /**
      * Detects ONLY real external USB OTG block disks.
      * On UFS phones, internal storage also lives at /dev/block/sd* — so we strictly
      * require `/usb` in the resolved sysfs path (or removable=1) and never return UFS/MMC.
+     * Scans through root first, then falls back to the same sysfs files with plain access.
      */
     suspend fun listUsbDisks(): List<BlockDisk> {
         val script = """
@@ -83,9 +132,40 @@ object RootFlashEngine {
               echo "/dev/block/${'$'}name|${'$'}name|${'$'}bytes|${'$'}full"
             done
         """.trimIndent()
-        val r = runSu(script)
-        if (r.code != 0 || r.output.isBlank()) return emptyList()
-        return r.output.lineSequence()
+        val r = runSu(script, SCAN_TIMEOUT_MS)
+        val parsed = parseDisks(r.output)
+        if (parsed.isNotEmpty()) return parsed
+        return scanSysfsDirect()
+    }
+
+    /** Same scan without root. Works when sysfs block entries are world-readable. */
+    private fun scanSysfsDirect(): List<BlockDisk> {
+        return runCatching {
+            val blocks = File("/sys/block").listFiles() ?: return emptyList()
+            blocks.filter { it.name.startsWith("sd") }.mapNotNull { d ->
+                val real = runCatching { d.canonicalPath }.getOrDefault("")
+                if (real.contains("ufs") || real.contains("ufshc") || real.contains("mmc")) return@mapNotNull null
+                val removable = File(d, "removable").readTextOrNull()?.trim() ?: "0"
+                if (!real.contains("usb") && removable != "1") return@mapNotNull null
+                val sectors = File(d, "size").readTextOrNull()?.trim()?.toLongOrNull() ?: 0L
+                val bytes = sectors * 512L
+                if (bytes <= 104_857_600L) return@mapNotNull null
+                val vendor = File(d, "device/vendor").readTextOrNull()?.trim().orEmpty()
+                val model = File(d, "device/model").readTextOrNull()?.trim().orEmpty()
+                BlockDisk(
+                    path = "/dev/block/${d.name}",
+                    name = d.name,
+                    sizeBytes = bytes,
+                    model = "$vendor $model".trim().ifBlank { "USB Drive" },
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun File.readTextOrNull(): String? = runCatching { if (exists()) readText() else null }.getOrNull()
+
+    private fun parseDisks(output: String): List<BlockDisk> =
+        output.lineSequence()
             .mapNotNull { line ->
                 val p = line.split('|')
                 if (p.size < 4) return@mapNotNull null
@@ -99,7 +179,6 @@ object RootFlashEngine {
                 )
             }
             .toList()
-    }
 
     /** Windows 11 bypass XML: skips TPM, Secure Boot, RAM, and forces local account. */
     fun bypassXml(arch: String = "amd64"): String = """
@@ -134,8 +213,9 @@ object RootFlashEngine {
      * Full root format + ISO flash:
      * 1) Unmount existing partitions
      * 2) Wipe & create GPT or MBR partition table
-     * 3) Format partition to FAT32, exFAT, NTFS, or ext4 (supports >4 GB install.esd!)
-     * 4) Optionally copy ISO contents + inject Windows 11 bypass XML
+     * 3) Wait for the new partition node
+     * 4) Format partition to FAT32, exFAT, NTFS, or ext4 (supports >4 GB install.esd!)
+     * 5) Optionally copy ISO contents + inject Windows 11 bypass XML
      */
     suspend fun formatAndFlash(
         ctx: Context,
@@ -161,7 +241,7 @@ object RootFlashEngine {
             if (ddMode && isoUri != null) {
                 val tmpIso = copyUriToCache(ctx, isoUri, onLog)
                 onLog("Writing raw image (DD mode) to ${disk.path}...")
-                val r = runSu("dd if='${tmpIso.absolutePath}' of='${disk.path}' bs=4M conv=fsync 2>&1")
+                val r = runSu("dd if='${tmpIso.absolutePath}' of='${disk.path}' bs=4M conv=fsync 2>&1", 300_000L)
                 tmpIso.delete()
                 if (r.code != 0) error("DD write failed: ${r.output}")
                 onLog("Syncing disk...")
@@ -185,6 +265,9 @@ object RootFlashEngine {
             }
 
             runSu("blockdev --rereadpt '${disk.path}' 2>/dev/null || partprobe '${disk.path}' 2>/dev/null || sleep 2")
+            onLog("Waiting for partition $part...")
+            waitForPartition(part, onLog)
+                ?: error("Partition $part did not appear. Replug the USB drive and try again.")
 
             onLog("Formatting $part as ${fs.label} ($safeLabel)...")
             val mkfsCmd = when (fs) {
@@ -193,7 +276,7 @@ object RootFlashEngine {
                 FsFormat.FAT32 -> "(command -v mkfs.vfat >/dev/null && mkfs.vfat -F 32 -n '$safeLabel' '$part') || (command -v mkfs.fat >/dev/null && mkfs.fat -F 32 -n '$safeLabel' '$part')"
                 FsFormat.EXT4 -> "mkfs.ext4 -F -L '$safeLabel' '$part'"
             }
-            val mr = runSu(mkfsCmd)
+            val mr = runSu(mkfsCmd, 120_000L)
             if (mr.code != 0) {
                 error("mkfs for ${fs.label} failed or tool not installed.\n${mr.output}")
             }
@@ -212,7 +295,7 @@ object RootFlashEngine {
                     error("Mount failed:\nISO: ${mountIso.output}\nUSB: ${mountUsb.output}")
                 }
                 onLog("Copying ISO files (supports >4 GB install.esd on ${fs.label})...")
-                val cp = runSu("cp -r '$mntIso/.' '$mntUsb/'")
+                val cp = runSu("cp -r '$mntIso/.' '$mntUsb/'", 900_000L)
                 if (win11Bypass) {
                     onLog("Injecting Windows 11 bypass (autounattend.xml)...")
                     val xmlFile = File(ctx.cacheDir, "autounattend.xml")
@@ -230,11 +313,22 @@ object RootFlashEngine {
         }
     }
 
+    /** Polls up to 12 seconds for the kernel to create the partition node. */
+    private suspend fun waitForPartition(part: String, onLog: (String) -> Unit): Boolean {
+        repeat(24) { i ->
+            val exists = runSu("[ -b '$part' ] && echo yes").output.contains("yes")
+            if (exists) return true
+            if (i == 8) onLog("Still waiting for $part...")
+            kotlinx.coroutines.delay(500)
+        }
+        return false
+    }
+
     private fun copyUriToCache(ctx: Context, uri: Uri, onLog: (String) -> Unit): File {
         onLog("Staging ISO image...")
         val out = File(ctx.cacheDir, "staged.iso")
         ctx.contentResolver.openInputStream(uri)?.use { input ->
-            out.outputStream().use { output -> input.copyTo(output, 1024 * 1024) }
+            out.outputStream().use { output -> input.copyTo(output, 1048576) }
         } ?: error("Could not read selected ISO file")
         return out
     }
