@@ -259,7 +259,7 @@ object RootFlashEngine {
                 """
                 if command -v sgdisk >/dev/null 2>&1; then
                   sgdisk --zap-all '${disk.path}' >/dev/null 2>&1 || true
-                  sgdisk -o -n 1:0:0 -t 1:0700 -c 1:'$safeLabel' '${disk.path}'
+                  sgdisk -n 1:0:0 -t 1:0700 -c 1:'$safeLabel' '${disk.path}'
                 elif command -v parted >/dev/null 2>&1; then
                   parted -s '${disk.path}' mklabel gpt mkpart primary 1MiB 100%
                 else
@@ -274,7 +274,7 @@ object RootFlashEngine {
                   printf 'o\nn\np\n1\n\n\nw\n' | fdisk '${disk.path}'
                 elif command -v sgdisk >/dev/null 2>&1; then
                   sgdisk --zap-all '${disk.path}' >/dev/null 2>&1 || true
-                  sgdisk -o -n 1:0:0 -t 1:0700 -c 1:'$safeLabel' '${disk.path}'
+                  sgdisk -n 1:0:0 -t 1:0700 -c 1:'$safeLabel' '${disk.path}'
                 else
                   echo 'NO_PART_TOOL'; exit 127
                 fi
