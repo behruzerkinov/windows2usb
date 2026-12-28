@@ -1,5 +1,21 @@
 # Changelog
 
+## v8.0
+
+- Fix ISO mount on Android root shell: attach the ISO with `losetup` and mount
+  it with `-t iso9660` / `-t udf`. Toybox `mount` has no working `-o loop` and
+  does not auto-detect the type.
+- Fix USB partition mount: always pass `-t` (`ntfs3`, `ntfs`, `exfat`, `vfat`,
+  `ext4`) and try `mount.ntfs-3g` / `mount.exfat-fuse` only if present.
+- Windows ISO support, Rufus style: Windows ISOs are copied file by file to the
+  formatted USB partition (not raw `dd`). Windows ISO is detected by
+  `sources/install.wim|esd|swm` and `bootmgr`.
+- FAT32 4 GB limit: clear error message. If `wimlib-imagex` is installed, the
+  large `install.wim` is split into `.swm` parts below 4 GB, like Rufus.
+- Check that the USB drive is big enough for the ISO before it is erased.
+- Longer timeouts for `dd` and file copy jobs on big images.
+- Show `wimlib-imagex` and `losetup` in the Root tool list.
+
 ## v0.2
 
 Release build: `NovaUSB 0.2` (versionCode 2).
