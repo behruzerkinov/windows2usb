@@ -12,16 +12,19 @@ android {
         applicationId = "io.novausb.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 2
+        versionName = "0.2"
     }
 
+    val keystore = rootProject.file("novausb-release.jks")
     signingConfigs {
-        create("release") {
-            storeFile = file("../novausb-release.jks")
-            storePassword = "NovaUsbRelease2026!"
-            keyAlias = "novausb"
-            keyPassword = "NovaUsbRelease2026!"
+        if (keystore.exists()) {
+            create("release") {
+                storeFile = keystore
+                storePassword = System.getenv("NOVAUSB_STORE_PASSWORD") ?: "NovaUsbRelease2026!"
+                keyAlias = "novausb"
+                keyPassword = System.getenv("NOVAUSB_KEY_PASSWORD") ?: "NovaUsbRelease2026!"
+            }
         }
     }
 
@@ -32,7 +35,9 @@ android {
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
             )
-            signingConfig = signingConfigs.getByName("release")
+            if (keystore.exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
@@ -59,5 +64,6 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
+    implementation("androidx.compose.foundation:foundation")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 }
