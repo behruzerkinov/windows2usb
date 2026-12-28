@@ -1,0 +1,241 @@
+package io.novausb.app.root
+
+import android.content.Context
+import android.net.Uri
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+
+enum class FsFormat(val id: String, val label: String, val hint: String) {
+    EXFAT("exfat", "exFAT", "Best for >4 GB ISOs"),
+    NTFS("ntfs", "NTFS", "Windows & >4 GB ESD"),
+    FAT32("vfat", "FAT32", "Universal (4 GB max)"),
+    EXT4("ext4", "ext4", "Linux native"),
+}
+
+enum class PartTable(val id: String, val label: String, val hint: String) {
+    GPT("gpt", "GPT", "UEFI (modern PCs)"),
+    MBR("mbr", "MBR", "BIOS / Legacy + UEFI"),
+}
+
+data class BlockDisk(
+    val path: String,
+    val name: String,
+    val sizeBytes: Long,
+    val model: String,
+) {
+    val sizeText: String
+        get() {
+            val gb = sizeBytes / (1024.0 * 1024.0 * 1024.0)
+            return if (gb >= 1.0) "%.1f GB".format(gb) else "${sizeBytes / (1024 * 1024)} MB"
+        }
+}
+
+object RootFlashEngine {
+    data class CmdResult(val code: Int, val output: String)
+
+    suspend fun runSu(cmd: String): CmdResult = withContext(Dispatchers.IO) {
+        try {
+            val proc = ProcessBuilder("su", "-c", cmd)
+                .redirectErrorStream(true)
+                .start()
+            val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
+            val code = proc.waitFor()
+            CmdResult(code, out.trim())
+        } catch (e: Exception) {
+            CmdResult(-1, e.message ?: "su failed")
+        }
+    }
+
+    suspend fun hasRoot(): Boolean {
+        val r = runSu("id -u")
+        return r.code == 0 && r.output.trim() == "0"
+    }
+
+    /**
+     * Detects ONLY real external USB OTG block disks.
+     * On UFS phones, internal storage also lives at /dev/block/sd* — so we strictly
+     * require `/usb` in the resolved sysfs path (or removable=1) and never return UFS/MMC.
+     */
+    suspend fun listUsbDisks(): List<BlockDisk> {
+        val script = """
+            for d in /sys/block/sd*; do
+              [ -e "${'$'}d" ] || continue
+              name=$(basename "${'$'}d")
+              real=$(readlink -f "${'$'}d" 2>/dev/null || echo "")
+              rem=$(cat "${'$'}d/removable" 2>/dev/null || echo 0)
+              case "${'$'}real" in
+                *ufs*|*ufshc*|*mmc*) continue ;;
+              esac
+              case "${'$'}real" in
+                *usb*) ;;
+                *) [ "${'$'}rem" = "1" ] || continue ;;
+              esac
+              sectors=$(cat "${'$'}d/size" 2>/dev/null || echo 0)
+              bytes=$((sectors*512))
+              [ "${'$'}bytes" -gt 104857600 ] || continue
+              vendor=$(cat "${'$'}d/device/vendor" 2>/dev/null | tr -d '\n' | sed 's/^ *//;s/ *$//')
+              model=$(cat "${'$'}d/device/model" 2>/dev/null | tr -d '\n' | sed 's/^ *//;s/ *$//')
+              full=$(echo "${'$'}vendor ${'$'}model" | sed 's/^ *//;s/ *$//')
+              [ -n "${'$'}full" ] || full="USB Drive"
+              echo "/dev/block/${'$'}name|${'$'}name|${'$'}bytes|${'$'}full"
+            done
+        """.trimIndent()
+        val r = runSu(script)
+        if (r.code != 0 || r.output.isBlank()) return emptyList()
+        return r.output.lineSequence()
+            .mapNotNull { line ->
+                val p = line.split('|')
+                if (p.size < 4) return@mapNotNull null
+                val size = p[2].toLongOrNull() ?: 0L
+                if (size <= 0L) return@mapNotNull null
+                BlockDisk(
+                    path = p[0],
+                    name = p[1],
+                    sizeBytes = size,
+                    model = p[3].trim().ifBlank { "USB Drive" },
+                )
+            }
+            .toList()
+    }
+
+    /** Windows 11 bypass XML: skips TPM, Secure Boot, RAM, and forces local account. */
+    fun bypassXml(arch: String = "amd64"): String = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <unattend xmlns="urn:schemas-microsoft-com:unattend">
+          <settings pass="windowsPE">
+            <component name="Microsoft-Windows-Setup" processorArchitecture="$arch" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+              <UserData><AcceptEula>true</AcceptEula><ProductKey><Key /></ProductKey></UserData>
+              <RunSynchronous>
+                <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State"><Order>1</Order><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+                <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State"><Order>2</Order><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+                <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State"><Order>3</Order><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassRAMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+              </RunSynchronous>
+            </component>
+          </settings>
+          <settings pass="specialize">
+            <component name="Microsoft-Windows-Deployment" processorArchitecture="$arch" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+              <RunSynchronous>
+                <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State"><Order>1</Order><Path>reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+              </RunSynchronous>
+            </component>
+          </settings>
+          <settings pass="oobeSystem">
+            <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="$arch" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+              <OOBE><HideOnlineAccountScreens>true</HideOnlineAccountScreens></OOBE>
+            </component>
+          </settings>
+        </unattend>
+    """.trimIndent()
+
+    /**
+     * Full root format + ISO flash:
+     * 1) Unmount existing partitions
+     * 2) Wipe & create GPT or MBR partition table
+     * 3) Format partition to FAT32, exFAT, NTFS, or ext4 (supports >4 GB install.esd!)
+     * 4) Optionally copy ISO contents + inject Windows 11 bypass XML
+     */
+    suspend fun formatAndFlash(
+        ctx: Context,
+        disk: BlockDisk,
+        isoUri: Uri?,
+        fs: FsFormat,
+        table: PartTable,
+        label: String,
+        ddMode: Boolean,
+        win11Bypass: Boolean,
+        onLog: (String) -> Unit,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val safeLabel = label.ifBlank { "NOVAUSB" }.uppercase().take(11)
+            val part = "${disk.path}1"
+
+            onLog("Checking root access...")
+            if (!hasRoot()) error("Root (su) is required to format to ${fs.label}")
+
+            onLog("Unmounting ${disk.name}...")
+            runSu("umount ${disk.path}* 2>/dev/null || true")
+
+            if (ddMode && isoUri != null) {
+                val tmpIso = copyUriToCache(ctx, isoUri, onLog)
+                onLog("Writing raw image (DD mode) to ${disk.path}...")
+                val r = runSu("dd if='${tmpIso.absolutePath}' of='${disk.path}' bs=4M conv=fsync 2>&1")
+                tmpIso.delete()
+                if (r.code != 0) error("DD write failed: ${r.output}")
+                onLog("Syncing disk...")
+                runSu("sync")
+                return@runCatching
+            }
+
+            onLog("Creating ${table.label} partition table on ${disk.path}...")
+            val partCmd = if (table == PartTable.GPT) {
+                "(command -v sgdisk >/dev/null && sgdisk --zap-all '${disk.path}' && sgdisk -n 1:0:0 -t 1:0700 -c 1:'$safeLabel' '${disk.path}') || " +
+                    "(command -v parted >/dev/null && parted -s '${disk.path}' mklabel gpt mkpart primary 1MiB 100%) || " +
+                    "echo 'NO_PART_TOOL'"
+            } else {
+                "(command -v parted >/dev/null && parted -s '${disk.path}' mklabel msdos mkpart primary 1MiB 100%) || " +
+                    "(printf 'o\nn\np\n1\n\n\nw\n' | fdisk '${disk.path}') || " +
+                    "echo 'NO_PART_TOOL'"
+            }
+            val pr = runSu(partCmd)
+            if (pr.output.contains("NO_PART_TOOL")) {
+                error("No partition tool (sgdisk/parted/fdisk) found on device. Install BusyBox/Termux tools.")
+            }
+
+            runSu("blockdev --rereadpt '${disk.path}' 2>/dev/null || partprobe '${disk.path}' 2>/dev/null || sleep 2")
+
+            onLog("Formatting $part as ${fs.label} ($safeLabel)...")
+            val mkfsCmd = when (fs) {
+                FsFormat.EXFAT -> "(command -v mkfs.exfat >/dev/null && mkfs.exfat -n '$safeLabel' '$part') || (command -v mkexfatfs >/dev/null && mkexfatfs -n '$safeLabel' '$part')"
+                FsFormat.NTFS -> "(command -v mkfs.ntfs >/dev/null && mkfs.ntfs -f -L '$safeLabel' '$part') || (command -v mkntfs >/dev/null && mkntfs -f -L '$safeLabel' '$part')"
+                FsFormat.FAT32 -> "(command -v mkfs.vfat >/dev/null && mkfs.vfat -F 32 -n '$safeLabel' '$part') || (command -v mkfs.fat >/dev/null && mkfs.fat -F 32 -n '$safeLabel' '$part')"
+                FsFormat.EXT4 -> "mkfs.ext4 -F -L '$safeLabel' '$part'"
+            }
+            val mr = runSu(mkfsCmd)
+            if (mr.code != 0) {
+                error("mkfs for ${fs.label} failed or tool not installed.\n${mr.output}")
+            }
+
+            if (isoUri != null) {
+                val tmpIso = copyUriToCache(ctx, isoUri, onLog)
+                val mntIso = "/data/local/tmp/novausb_iso"
+                val mntUsb = "/data/local/tmp/novausb_usb"
+                onLog("Mounting ISO and USB partition...")
+                runSu("mkdir -p '$mntIso' '$mntUsb'")
+                val mountIso = runSu("mount -o loop,ro '${tmpIso.absolutePath}' '$mntIso'")
+                val mountUsb = runSu("mount '$part' '$mntUsb'")
+                if (mountIso.code != 0 || mountUsb.code != 0) {
+                    runSu("umount '$mntIso' 2>/dev/null; umount '$mntUsb' 2>/dev/null")
+                    tmpIso.delete()
+                    error("Mount failed:\nISO: ${mountIso.output}\nUSB: ${mountUsb.output}")
+                }
+                onLog("Copying ISO files (supports >4 GB install.esd on ${fs.label})...")
+                val cp = runSu("cp -r '$mntIso/.' '$mntUsb/'")
+                if (win11Bypass) {
+                    onLog("Injecting Windows 11 bypass (autounattend.xml)...")
+                    val xmlFile = File(ctx.cacheDir, "autounattend.xml")
+                    xmlFile.writeText(bypassXml())
+                    runSu("cp '${xmlFile.absolutePath}' '$mntUsb/autounattend.xml'")
+                    xmlFile.delete()
+                }
+                onLog("Syncing and unmounting...")
+                runSu("sync && umount '$mntIso' && umount '$mntUsb' && rmdir '$mntIso' '$mntUsb'")
+                tmpIso.delete()
+                if (cp.code != 0) error("Copy failed: ${cp.output}")
+            }
+
+            onLog("Done! Drive formatted to ${fs.label} and ready.")
+        }
+    }
+
+    private fun copyUriToCache(ctx: Context, uri: Uri, onLog: (String) -> Unit): File {
+        onLog("Staging ISO image...")
+        val out = File(ctx.cacheDir, "staged.iso")
+        ctx.contentResolver.openInputStream(uri)?.use { input ->
+            out.outputStream().use { output -> input.copyTo(output, 1024 * 1024) }
+        } ?: error("Could not read selected ISO file")
+        return out
+    }
+}
