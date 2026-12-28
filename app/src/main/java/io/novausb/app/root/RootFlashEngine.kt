@@ -60,9 +60,10 @@ object RootFlashEngine {
 
     suspend fun runSu(cmd: String, timeoutMs: Long = SU_TIMEOUT_MS): CmdResult = withContext(Dispatchers.IO) {
         var proc: Process? = null
+        val wrapped = "export PATH=\"\$PATH:/system/bin:/system/xbin:/sbin:/data/data/com.termux/files/usr/bin\"; $cmd"
         val result = withTimeoutOrNull(timeoutMs) {
             try {
-                proc = ProcessBuilder("su", "-c", cmd)
+                proc = ProcessBuilder("su", "-c", wrapped)
                     .redirectErrorStream(true)
                     .start()
                 val out = BufferedReader(InputStreamReader(proc!!.inputStream)).use { it.readText() }
@@ -125,13 +126,12 @@ object RootFlashEngine {
                 continue
               fi
               sectors=$(cat "${'$'}d/size" 2>/dev/null || echo 0)
-              bytes=$((sectors*512))
-              [ "${'$'}bytes" -gt 104857600 ] || continue
+              [ "${'$'}sectors" -gt 204800 ] || continue
               vendor=$(cat "${'$'}d/device/vendor" 2>/dev/null | tr -d '\n' | sed 's/^ *//;s/ *$//')
               model=$(cat "${'$'}d/device/model" 2>/dev/null | tr -d '\n' | sed 's/^ *//;s/ *$//')
               full=$(echo "${'$'}vendor ${'$'}model" | sed 's/^ *//;s/ *$//')
               [ -n "${'$'}full" ] || full="USB Drive"
-              echo "/dev/block/${'$'}name|${'$'}name|${'$'}bytes|${'$'}full"
+              echo "/dev/block/${'$'}name|${'$'}name|${'$'}sectors|${'$'}full"
             done
         """.trimIndent()
         val r = runSu(script, SCAN_TIMEOUT_MS)
@@ -173,8 +173,9 @@ object RootFlashEngine {
             .mapNotNull { line ->
                 val p = line.split('|')
                 if (p.size < 4) return@mapNotNull null
-                val size = p[2].toLongOrNull() ?: 0L
-                if (size <= 0L) return@mapNotNull null
+                val sectors = p[2].toLongOrNull() ?: 0L
+                val size = sectors * 512L
+                if (size <= 104_857_600L) return@mapNotNull null
                 BlockDisk(
                     path = p[0],
                     name = p[1],
@@ -260,18 +261,20 @@ object RootFlashEngine {
                     "echo 'NO_PART_TOOL'"
             } else {
                 "(command -v parted >/dev/null && parted -s '${disk.path}' mklabel msdos mkpart primary 1MiB 100%) || " +
-                    "(printf 'o\nn\np\n1\n\n\nw\n' | fdisk '${disk.path}') || " +
+                    "(command -v fdisk >/dev/null && printf 'o\\nn\\np\\n1\\n\\n\\nw\\n' | fdisk '${disk.path}') || " +
+                    "(command -v sgdisk >/dev/null && sgdisk --zap-all '${disk.path}' && sgdisk -n 1:0:0 -t 1:0700 -c 1:'$safeLabel' '${disk.path}') || " +
                     "echo 'NO_PART_TOOL'"
             }
-            val pr = runSu(partCmd)
+            val pr = runSu(partCmd, 30_000L)
             if (pr.output.contains("NO_PART_TOOL")) {
-                error("No partition tool (sgdisk/parted/fdisk) found on device. Install BusyBox/Termux tools.")
+                error("No partition tool (sgdisk/parted/fdisk) found on device.")
             }
 
             runSu("blockdev --rereadpt '${disk.path}' 2>/dev/null || partprobe '${disk.path}' 2>/dev/null || sleep 2")
             onLog("Waiting for partition $part...")
-            waitForPartition(part, onLog)
-                ?: error("Partition $part did not appear. Replug the USB drive and try again.")
+            if (!waitForPartition(part, onLog)) {
+                error("Partition $part did not appear. Replug the USB drive and try again.")
+            }
 
             onLog("Formatting $part as ${fs.label} ($safeLabel)...")
             val mkfsCmd = when (fs) {
@@ -292,7 +295,12 @@ object RootFlashEngine {
                 onLog("Mounting ISO and USB partition...")
                 runSu("mkdir -p '$mntIso' '$mntUsb'")
                 val mountIso = runSu("mount -o loop,ro '${tmpIso.absolutePath}' '$mntIso'")
-                val mountUsb = runSu("mount '$part' '$mntUsb'")
+                val mountUsbCmd = when (fs) {
+                    FsFormat.NTFS -> "mount -t ntfs3 '$part' '$mntUsb' || mount.ntfs-3g '$part' '$mntUsb' || mount '$part' '$mntUsb'"
+                    FsFormat.EXFAT -> "mount -t exfat '$part' '$mntUsb' || mount '$part' '$mntUsb'"
+                    else -> "mount '$part' '$mntUsb'"
+                }
+                val mountUsb = runSu(mountUsbCmd)
                 if (mountIso.code != 0 || mountUsb.code != 0) {
                     runSu("umount '$mntIso' 2>/dev/null; umount '$mntUsb' 2>/dev/null")
                     tmpIso.delete()

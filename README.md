@@ -1,7 +1,7 @@
 # NovaUSB
 
 [![Release](https://img.shields.io/github/v/release/behruzerkinov/windows2usb?style=flat-square&color=0A66FF&label=Release)](https://github.com/behruzerkinov/windows2usb/releases/latest)
-[![Download APK](https://img.shields.io/badge/Download-NovaUSB--v3.apk-0A66FF?style=flat-square&logo=android&logoColor=white)](https://github.com/behruzerkinov/windows2usb/releases/latest/download/NovaUSB-v3.apk)
+[![Download APK](https://img.shields.io/badge/Download-NovaUSB--v4.apk-0A66FF?style=flat-square&logo=android&logoColor=white)](https://github.com/behruzerkinov/windows2usb/releases/latest/download/NovaUSB-v4.apk)
 [![Platform](https://img.shields.io/badge/Android-8.0%2B%20(Root)-1E293B?style=flat-square&logo=android&logoColor=3DDC84)](https://github.com/behruzerkinov/windows2usb)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?style=flat-square&logo=kotlin&logoColor=white)](app/src/main/java/io/novausb/app/ui/NovaUsbApp.kt)
 
@@ -25,7 +25,7 @@ Root-powered Android USB formatter and bootable ISO creator built with Kotlin an
 ## Quick Links
 
 - **[Latest Release & Changelog](https://github.com/behruzerkinov/windows2usb/releases/latest)**
-- **[Direct APK Download (`NovaUSB-v3.apk`)](https://github.com/behruzerkinov/windows2usb/releases/latest/download/NovaUSB-v3.apk)**
+- **[Direct APK Download (`NovaUSB-v4.apk`)](https://github.com/behruzerkinov/windows2usb/releases/latest/download/NovaUSB-v4.apk)**
 - **[Report an Issue](https://github.com/behruzerkinov/windows2usb/issues/new)**
 
 ---
