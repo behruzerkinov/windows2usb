@@ -256,18 +256,36 @@ object RootFlashEngine {
 
             onLog("Creating ${table.label} partition table on ${disk.path}...")
             val partCmd = if (table == PartTable.GPT) {
-                "(command -v sgdisk >/dev/null && sgdisk --zap-all '${disk.path}' && sgdisk -n 1:0:0 -t 1:0700 -c 1:'$safeLabel' '${disk.path}') || " +
-                    "(command -v parted >/dev/null && parted -s '${disk.path}' mklabel gpt mkpart primary 1MiB 100%) || " +
-                    "echo 'NO_PART_TOOL'"
+                """
+                if command -v sgdisk >/dev/null 2>&1; then
+                  sgdisk --zap-all '${disk.path}' >/dev/null 2>&1 || true
+                  sgdisk -o -n 1:0:0 -t 1:0700 -c 1:'$safeLabel' '${disk.path}'
+                elif command -v parted >/dev/null 2>&1; then
+                  parted -s '${disk.path}' mklabel gpt mkpart primary 1MiB 100%
+                else
+                  echo 'NO_PART_TOOL'; exit 127
+                fi
+                """.trimIndent()
             } else {
-                "(command -v parted >/dev/null && parted -s '${disk.path}' mklabel msdos mkpart primary 1MiB 100%) || " +
-                    "(command -v fdisk >/dev/null && printf 'o\\nn\\np\\n1\\n\\n\\nw\\n' | fdisk '${disk.path}') || " +
-                    "(command -v sgdisk >/dev/null && sgdisk --zap-all '${disk.path}' && sgdisk -n 1:0:0 -t 1:0700 -c 1:'$safeLabel' '${disk.path}') || " +
-                    "echo 'NO_PART_TOOL'"
+                """
+                if command -v parted >/dev/null 2>&1; then
+                  parted -s '${disk.path}' mklabel msdos mkpart primary 1MiB 100%
+                elif command -v fdisk >/dev/null 2>&1; then
+                  printf 'o\nn\np\n1\n\n\nw\n' | fdisk '${disk.path}'
+                elif command -v sgdisk >/dev/null 2>&1; then
+                  sgdisk --zap-all '${disk.path}' >/dev/null 2>&1 || true
+                  sgdisk -o -n 1:0:0 -t 1:0700 -c 1:'$safeLabel' '${disk.path}'
+                else
+                  echo 'NO_PART_TOOL'; exit 127
+                fi
+                """.trimIndent()
             }
             val pr = runSu(partCmd, 30_000L)
             if (pr.output.contains("NO_PART_TOOL")) {
                 error("No partition tool (sgdisk/parted/fdisk) found on device.")
+            }
+            if (pr.code != 0) {
+                error("Partitioning failed (code ${pr.code}):\n${pr.output}")
             }
 
             runSu("blockdev --rereadpt '${disk.path}' 2>/dev/null || partprobe '${disk.path}' 2>/dev/null || sleep 2")
