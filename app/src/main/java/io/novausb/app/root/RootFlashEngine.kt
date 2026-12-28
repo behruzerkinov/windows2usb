@@ -254,38 +254,38 @@ object RootFlashEngine {
                 return@runCatching
             }
 
+            onLog("Wiping old partition table on ${disk.path}...")
+            runSu("dd if=/dev/zero of='${disk.path}' bs=1048576 count=1 conv=fsync 2>/dev/null || true", 30_000L)
+
             onLog("Creating ${table.label} partition table on ${disk.path}...")
-            val partCmd = if (table == PartTable.GPT) {
-                """
-                if command -v sgdisk >/dev/null 2>&1; then
-                  sgdisk --zap-all '${disk.path}' >/dev/null 2>&1 || true
-                  sgdisk -n 1:0:0 -t 1:0700 -c 1:'$safeLabel' '${disk.path}'
-                elif command -v parted >/dev/null 2>&1; then
-                  parted -s '${disk.path}' mklabel gpt mkpart primary 1MiB 100%
-                else
-                  echo 'NO_PART_TOOL'; exit 127
-                fi
-                """.trimIndent()
+            if (table == PartTable.MBR) {
+                val totalSectors = disk.sizeBytes / 512L
+                val mbrFile = File(ctx.cacheDir, "mbr.bin")
+                writeMbr(mbrFile, totalSectors, fs)
+                val dr = runSu("dd if='${mbrFile.absolutePath}' of='${disk.path}' bs=512 count=1 conv=fsync 2>&1", 30_000L)
+                mbrFile.delete()
+                if (dr.code != 0) error("MBR write failed:\n${dr.output}")
             } else {
-                """
-                if command -v parted >/dev/null 2>&1; then
-                  parted -s '${disk.path}' mklabel msdos mkpart primary 1MiB 100%
-                elif command -v fdisk >/dev/null 2>&1; then
-                  printf 'o\nn\np\n1\n\n\nw\n' | fdisk '${disk.path}'
-                elif command -v sgdisk >/dev/null 2>&1; then
-                  sgdisk --zap-all '${disk.path}' >/dev/null 2>&1 || true
-                  sgdisk -n 1:0:0 -t 1:0700 -c 1:'$safeLabel' '${disk.path}'
-                else
-                  echo 'NO_PART_TOOL'; exit 127
-                fi
+                val gptCmd = """
+                    if command -v sgdisk >/dev/null 2>&1; then
+                      sgdisk --zap-all '${disk.path}' >/dev/null 2>&1 || true
+                      sgdisk --new=1:0:0 --typecode=1:0700 --change-name=1:'$safeLabel' '${disk.path}'
+                    elif command -v parted >/dev/null 2>&1; then
+                      parted -s '${disk.path}' mklabel gpt mkpart primary 1MiB 100%
+                    else
+                      echo 'NO_GPT_TOOL'; exit 127
+                    fi
                 """.trimIndent()
-            }
-            val pr = runSu(partCmd, 30_000L)
-            if (pr.output.contains("NO_PART_TOOL")) {
-                error("No partition tool (sgdisk/parted/fdisk) found on device.")
-            }
-            if (pr.code != 0) {
-                error("Partitioning failed (code ${pr.code}):\n${pr.output}")
+                val pr = runSu(gptCmd, 30_000L)
+                if (pr.code != 0) {
+                    onLog("GPT tool unavailable (${pr.output.lines().firstOrNull().orEmpty()}); writing MBR fallback...")
+                    val totalSectors = disk.sizeBytes / 512L
+                    val mbrFile = File(ctx.cacheDir, "mbr.bin")
+                    writeMbr(mbrFile, totalSectors, fs)
+                    val dr = runSu("dd if='${mbrFile.absolutePath}' of='${disk.path}' bs=512 count=1 conv=fsync 2>&1", 30_000L)
+                    mbrFile.delete()
+                    if (dr.code != 0) error("Partitioning failed:\n${dr.output}")
+                }
             }
 
             runSu("blockdev --rereadpt '${disk.path}' 2>/dev/null || partprobe '${disk.path}' 2>/dev/null || sleep 2")
@@ -352,6 +352,33 @@ object RootFlashEngine {
             kotlinx.coroutines.delay(500)
         }
         return false
+    }
+
+    private fun writeMbr(file: File, totalSectors: Long, fs: FsFormat) {
+        val mbr = ByteArray(512)
+        val partType: Byte = when (fs) {
+            FsFormat.FAT32 -> 0x0C
+            FsFormat.EXT4 -> 0x83.toByte()
+            FsFormat.NTFS, FsFormat.EXFAT -> 0x07
+        }
+        val startLba = 2048L
+        val countLba = (totalSectors - startLba).coerceIn(1L, 0xFFFFFFFFL)
+        val off = 446
+        mbr[off] = 0x80.toByte()
+        mbr[off + 1] = 0x00
+        mbr[off + 2] = 0x02
+        mbr[off + 3] = 0x00
+        mbr[off + 4] = partType
+        mbr[off + 5] = 0xFE.toByte()
+        mbr[off + 6] = 0xFF.toByte()
+        mbr[off + 7] = 0xFF.toByte()
+        for (i in 0..3) {
+            mbr[off + 8 + i] = ((startLba ushr (i * 8)) and 0xFF).toByte()
+            mbr[off + 12 + i] = ((countLba ushr (i * 8)) and 0xFF).toByte()
+        }
+        mbr[510] = 0x55
+        mbr[511] = 0xAA.toByte()
+        file.writeBytes(mbr)
     }
 
     private fun copyUriToCache(ctx: Context, uri: Uri, onLog: (String) -> Unit): File {

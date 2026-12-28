@@ -419,7 +419,11 @@ fun NovaUsbApp(
             title = { Text(if (busy) "Working..." else if (statusOk == true) "Done!" else "Failed") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    if (busy) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    } else {
+                        LinearProgressIndicator(progress = { 1f }, modifier = Modifier.fillMaxWidth())
+                    }
                     if (settings.showLog) {
                         Text(
                             logText.ifBlank { "Starting job..." },
